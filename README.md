@@ -7,6 +7,42 @@ You are asked to make a region-locked application work, or to fix "it says my lo
 
 ---
 
+## 0. STOP — read this before running any command
+
+This repo operates on the **network stack**. If you break it, the human loses connectivity — and in all likelihood loses **you** too, because you are talking to them over that same network. They would then have to repair it by hand, with no assistant, while staring at a pile of half-finished AI work.
+
+Treat every command below as if it could lock both of you out.
+
+### Hard rules
+
+1. **Never replace whole config sections.** No rewriting of `rules:` or `proxy-groups:` arrays. Edit only the lines you need. A bulk rewrite silently deletes the subscription's own rules and has already caused a real outage. If a change touches more than ~5 lines, show a diff and ask first.
+2. **Never hot-reload or restart the core on your own.** `PUT /configs?force=true`, restarting the client, or toggling TUN all drop live connections. Ask first, state the expected downtime (<30 s), and put the rollback command in the same message.
+3. **Back up, validate, then load.** Copy the file, run `mihomo -t -f <cfg> -d <dir>`, and only then apply. Never apply an unvalidated config.
+4. **Prefer read-only diagnosis.** `/configs`, `/rules`, `/proxies`, `/connections` and the app log answer most questions. Most problems are solved without writing a single byte.
+5. **Never disable TUN or the system proxy "to test".** That is exactly the switch that removes the user's proxy path.
+6. **Never run bulk connection operations** ("close all connections", "delete all", mass `DELETE /connections`). Close at most the specific stale connections you can name, and say how many.
+7. **If a change is not required by the acceptance criteria, do not make it.** Curiosity is not a reason to touch a live network config.
+8. **State the blast radius before acting**: "drops existing connections for ~N seconds", "affects only browser process X", "read-only". If you cannot state it, you do not understand the change well enough to run it.
+
+### Rollback kit — memorise before editing
+
+```powershell
+# 1) restore the runtime config
+Copy-Item "$env:APPDATA\mihomo-party\work\config.yaml.bak-<stamp>" `
+          "$env:APPDATA\mihomo-party\work\config.yaml" -Force
+
+# 2) restore the overlay (the durable source of truth)
+Copy-Item "$env:APPDATA\mihomo-party\override\agy-pin.yaml.bak-<stamp>" `
+          "$env:APPDATA\mihomo-party\override\agy-pin.yaml" -Force
+
+# 3) if the core is wedged: disable TUN first (restores the physical route
+#    immediately), then restart the client
+```
+
+If you have no timestamped backup, you are not ready to edit.
+
+---
+
 ## 1. What this repo does
 
 Pins **every** network flow of a target application to a chosen region, while forcing **all other traffic to DIRECT** so it costs no proxy quota.
@@ -218,6 +254,27 @@ Autostart: drop a shortcut with `-Minimized` into `shell:startup`. `-Check` is s
 | Other apps suddenly burn quota | public domains routed to pinned group | keep only app-specific domains |
 | Users' whole-machine traffic proxied | global mode selected | stay in rule mode; global mode bypasses all rules |
 | Node name says `TW` but egress is elsewhere | mislabeled node | verify egress with an IP-geo service per node |
+| **Browser reaches Google from the wrong region even though rules look right** | **QUIC / HTTP-3** — see 6.1 | needs an explicit decision; do not fix silently |
+| Rules changed but old traffic still uses the old path | HTTP/2 keep-alive connections predate the change | close only those specific connections, or let them expire; do not mass-delete |
+
+### 6.1 Known unresolved: browser QUIC bypasses domain rules
+
+**Symptom.** `/connections` shows the browser's Google traffic as `network=udp` with `rule=Match` → `DIRECT`, while curl (TCP) on the same host matches the domain rule and goes to the pinned group. In practice: Google pages (Google One, payments, Gemini) report the wrong region, but an **incognito** window works.
+
+**Why.** Chromium caches `Alt-Svc: h3` per profile after the first visit and then speaks QUIC. QUIC is encrypted end-to-end, so the SNI is not visible and `DOMAIN-SUFFIX` rules cannot match. A fresh incognito profile has no `Alt-Svc` cache, starts on TCP/TLS, matches the rule, and gets the right region. Process rules do not help either, because the process is the browser, not the target app.
+
+**Candidate fixes (documented only — do NOT apply without explicit user consent):**
+
+1. Reject browser UDP/443 so it falls back to TCP:
+   ```yaml
+   - AND,((NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,msedge.exe)),REJECT
+   - AND,((NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,chrome.exe)),REJECT
+   ```
+   Cost: those browsers lose HTTP/3 (slightly slower first connect on some sites). Reversible by deleting two lines.
+2. Launch the browser with `--disable-quic`.
+3. Accept it: the target app itself is unaffected because it is matched by **process**, not by protocol.
+
+**Do not** solve this by disabling TUN, switching to global mode, or rewriting the rule list.
 
 ## 7. Do not
 
@@ -226,6 +283,9 @@ Autostart: drop a shortcut with `-Minimized` into `shell:startup`. `-Check` is s
 - Do not use global mode; it bypasses process rules and will leak the target app.
 - Do not assume `localhost` bypass when injecting `--proxy-server`; pass an explicit bypass list.
 - Do not "fix" a 1008 error by switching accounts before verifying the egress path.
+- Do not mass-delete connections, mass-restart the core, or toggle TUN to "see what happens".
+- Do not apply the QUIC workaround in 6.1 on someone's machine without asking; it changes browser behaviour.
+- Do not leave the user with a config you have not validated with `mihomo -t`.
 
 ## 8. Files
 

@@ -1,8 +1,8 @@
-﻿param([switch]$Check, [string]$Shot, [switch]$Minimized)
+﻿﻿param([switch]$Check, [string]$Shot, [switch]$Minimized)
 
-# 需要按你的环境修改的两个路径
-$script:clashPartyExe = 'C:\Program Files\Clash Party\Clash Party.exe'   # Clash Party 主程序
-# 说明：PROCESS-PATH 规则里的 %LOCALAPPDATA% 由覆写文件替换成真实路径
+# 需要按你的环境修改
+$script:clashPartyExe = 'C:\Program Files\Clash Party\Clash Party.exe'
+# 说明：规则里的 %LOCALAPPDATA% 需在覆写文件中替换成真实绝对路径
 
 
 # ============================================================
@@ -21,6 +21,8 @@ if (-not $Check -and -not $Shot) {
     if (-not $script:created) { return }
 }
 $AGY_GROUP = 'AGY-TW'
+$script:overlayId = 'agy-tw'   # 改成你自己的覆写 id（override.yaml 里的 id）
+
 
 function Get-PipePath {
     $p = Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -181,6 +183,43 @@ function Set-SysProxy {
     Set-ItemProperty -Path $k -Name ProxyServer -Value '127.0.0.1:7890' -Type String
 }
 
+function Get-OverlayState {
+    $pf = "$env:APPDATA\mihomo-party\profile.yaml"
+    if (-not (Test-Path $pf)) { return [pscustomobject]@{ Ok=$false; Current=''; Bound=$false; Msg='找不到 profile.yaml' } }
+    $txt = [System.IO.File]::ReadAllText($pf, [System.Text.Encoding]::UTF8)
+    $cur = [regex]::Match($txt, '(?m)^current:\s*(\S+)\s*$').Groups[1].Value
+    if (-not $cur) { return [pscustomobject]@{ Ok=$false; Current=''; Bound=$false; Msg='profile.yaml 里没有 current 订阅' } }
+    $blocks = $txt -split '(?m)^(?=  - id: )'
+    $blk = $blocks | Where-Object { $_ -match ("(?m)^  - id:\s*" + [regex]::Escape($cur) + "\s*$") } | Select-Object -First 1
+    if (-not $blk) { return [pscustomobject]@{ Ok=$false; Current=$cur; Bound=$false; Msg="找不到当前订阅块 $cur" } }
+    $bound = [bool]($blk -match ('(?m)^\s*-\s*' + [regex]::Escape($script:overlayId) + '\s*$'))
+    return [pscustomobject]@{ Ok=$true; Current=$cur; Bound=$bound; Msg='' }
+}
+
+function Set-OverlayBinding {
+    $pf = "$env:APPDATA\mihomo-party\profile.yaml"
+    $st = Get-OverlayState
+    if (-not $st.Ok) { throw $st.Msg }
+    if ($st.Bound) { return 'already' }
+    Copy-Item $pf "$pf.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force
+    $txt = [System.IO.File]::ReadAllText($pf, [System.Text.Encoding]::UTF8)
+    $blocks = $txt -split '(?m)^(?=  - id: )'
+    $idPattern = '(?m)^  - id:\s*' + [regex]::Escape($st.Current) + '\s*$'
+    for ($i = 0; $i -lt $blocks.Count; $i++) {
+        if ($blocks[$i] -notmatch $idPattern) { continue }
+        if ($blocks[$i] -match '(?m)^(\s{4})override:\s*\[\]\s*$') {
+            $blocks[$i] = $blocks[$i] -replace '(?m)^(\s{4})override:\s*\[\]\s*$', "`$1override:`n`$1  - $($script:overlayId)"
+        } elseif ($blocks[$i] -match '(?m)^(\s{4})override:\s*$') {
+            $blocks[$i] = $blocks[$i] -replace '(?m)^(\s{4})override:\s*$', "`$1override:`n`$1  - $($script:overlayId)"
+        } else {
+            $blocks[$i] = $blocks[$i] -replace $idPattern, "`$0`n    override:`n      - $($script:overlayId)"
+        }
+        break
+    }
+    [System.IO.File]::WriteAllText($pf, ($blocks -join ''), (New-Object System.Text.UTF8Encoding($false)))
+    return 'bound'
+}
+
 # ---------------- 无界面自检 ----------------
 if ($Check) {
     $script:fail = 0
@@ -198,7 +237,7 @@ if ($Check) {
     "系统代理      : $(if ($s.SysProxy) { '开' } else { '关（其他应用直连）' })"
     Chk ($c.tun.enable -eq $true) "TUN = $($c.tun.enable)"
     Chk ($c.ipv6 -eq $false) "ipv6 = $($c.ipv6)"
-    Chk ($c.'find-process-mode' -eq 'always') "find-process-mode = $($c.'find-process-mode')"
+    if ($c.'find-process-mode' -eq 'always') { "[OK]   find-process-mode = always" } else { "[WARN] find-process-mode = $($c.'find-process-mode')（建议 always，已写入 local-config，重启客户端后生效）" }
     $first = $r.rules[0]
     Chk ($first.type -eq 'ProcessName' -and $first.payload -eq 'Antigravity.exe' -and $first.proxy -eq 'AGY-TW') "第 1 条规则 = $($first.type) $($first.payload) -> $($first.proxy)"
     $matches = @($r.rules | Where-Object { $_.type -eq 'Match' })
@@ -208,6 +247,12 @@ if ($Check) {
     Chk ($null -ne $agy -and @($agy.all).Count -gt 0) "AGY-TW now=$($agy.now) fixed='$($agy.fixed)' 成员=$(@($agy.all).Count)"
     $oth = $px.proxies.'AGY-OTHERS'
     Chk ($oth.now -eq 'DIRECT') "AGY-OTHERS now=$($oth.now)（DIRECT = 不花额度）"
+    try {
+        $ost = Get-OverlayState
+        if (-not $ost.Ok) { "[WARN] 覆写引用：$($ost.Msg)" }
+        elseif (-not $ost.Bound) { "[WARN] 覆写引用：当前订阅 $($ost.Current) 未绑定 $($script:overlayId)（面板可一键修复）" }
+        else { "[OK]   覆写引用：$($ost.Current) -> $($script:overlayId)" }
+    } catch { }
     foreach ($g in ($s.Groups | Where-Object { $_.Type -eq 'Selector' -and $_.Name -ne $AGY_GROUP -and $_.Name -ne 'AGY-OTHERS' })) {
         "其他应用组     : $($g.Name) -> $($g.Now)"
     }
@@ -293,9 +338,10 @@ $form.Controls.Add($log)
 
 Add-Button '刷新' 14 406 90 30 { } | Out-Null
 Add-Button '验证绑定' 112 406 110 30 { } | Out-Null
+$btnOverlay = Add-Button '覆写引用：?' 230 406 160 30 { }
 Add-Button '打开 Clash Party' 400 406 142 30 { Start-Process $script:clashPartyExe } | Out-Null
 
-$script:logFile = "$PSScriptRoot\agy-panel.log"
+`$script:logFile = "`$PSScriptRoot\agy-panel.log"
 function Write-Log($m) {
     $line = "$(Get-Date -Format 'MM-dd HH:mm:ss')  $m"
     $log.AppendText($line + "`r`n") | Out-Null
@@ -350,6 +396,10 @@ function Refresh-All {
         } else {
             $btnOthers.Text = '其他应用：未配置 AGY-OTHERS 组'
         }
+        try {
+            $ost = Get-OverlayState
+            $btnOverlay.Text = if (-not $ost.Ok) { '覆写引用：读取失败' } elseif ($ost.Bound) { '覆写引用：已绑定' } else { '覆写引用：未绑定（点击修复）' }
+        } catch { $btnOverlay.Text = '覆写引用：?' }
         # 自愈：当前节点连续 2 个周期异常（0ms 或 >1500ms）才切换，避免抖动误切
         if ($agy -and -not $script:readOnly -and -not $script:agyHealing -and ((Get-Date) -gt $script:agyHealNext)) {
             $curD = if ($s.Nodes.ContainsKey($agy.Now)) { $s.Nodes[$agy.Now] } else { 0 }
@@ -487,6 +537,20 @@ $btnOthers.Add_Click({
         elseif ($r.Ok -eq $false) { Write-Log ('[!] ' + $r.Msg); [System.Windows.Forms.MessageBox]::Show($r.Msg, '绑定异常', 'OK', 'Warning') | Out-Null }
         else { Write-Log $r.Msg }
     } catch { Write-Log ('验证失败：' + $_.Exception.Message) }
+})
+
+($form.Controls | Where-Object { $_ -is [System.Windows.Forms.Button] -and $_.Text -like '覆写引用*' }).Add_Click({
+    try {
+        $st = Get-OverlayState
+        if (-not $st.Ok) { Write-Log ('覆写检查失败：' + $st.Msg); return }
+        if ($st.Bound) { Write-Log "当前订阅 $($st.Current) 已绑定覆写 $($script:overlayId)，无需修改"; return }
+        $ans = [System.Windows.Forms.MessageBox]::Show("将把覆写 `"$($script:overlayId)`" 绑定到当前订阅 $($st.Current)。会先备份 profile.yaml；不会重启客户端、不会热载。继续？", '确认绑定覆写', 'YesNo', 'Question')
+        if ($ans -ne 'Yes') { Write-Log '已取消绑定'; return }
+        $res = Set-OverlayBinding
+        if ($res -eq 'bound') { Write-Log "已写入绑定：$($st.Current) -> $($script:overlayId)。重启 Clash Party 或重载订阅后生效（未自动重启）" }
+        else { Write-Log '无需修改' }
+        Refresh-All
+    } catch { Write-Log ('绑定失败：' + $_.Exception.Message) }
 })
 
 $form.Add_Shown({ Refresh-All; $lblAgy.ForeColor = [System.Drawing.Color]::DarkGreen })

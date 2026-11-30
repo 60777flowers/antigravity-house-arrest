@@ -26,6 +26,7 @@ Treat every command below as if it could lock both of you out.
 9. **One action, one confirmation.** "Yes, you may edit the config" does **not** mean "yes, you may hot-reload / switch mode / toggle the proxy / restart the core". Ask for each destructive step separately, and never bundle them.
 10. **`-Check` is the only read-only entry point** (GET only). `-Shot` writes a PNG and still builds the UI; the panel itself is a **control surface** that can flip TUN, switch nodes and rewrite the system proxy. Never run the panel and call it "just a check".
 11. **Before any risky step, confirm an alternative channel exists** (phone hotspot, mobile tethering, a second machine). If the agent is running over the same link it is about to modify, say so out loud.
+12. **Re-binding the overlay is a user-initiated action, never a background one.** After a subscription re-import the `override` reference silently resets; the fix is a single explicit button press (or one command), with a backup. Do **not** add a watcher, a scheduled job, or any loop that "keeps the reference correct" — a script chasing the config is how you get an unrecoverable state during an outage. If the network is already broken, the human must be able to re-apply the binding by hand.
 
 ### Rollback kit — memorise before editing
 
@@ -160,6 +161,14 @@ current: <current-id>
 
 > Re-importing a subscription creates a **new id** and silently drops this reference. After any re-import, re-check that `override` still contains the id.
 
+The shipped panel has a **one-click fix** for exactly this: the bottom-right button reads `覆写引用：已绑定` or `覆写引用：未绑定（点击修复）`. Clicking it:
+
+- reads `profile.yaml`, finds the `current` subscription, and checks whether the overlay id is referenced;
+- if missing, backs up `profile.yaml` and inserts the reference;
+- **never** restarts the client, never hot-reloads, never touches the core — it only edits the file and tells you to reload when convenient.
+
+`agy-panel.ps1 -Check` prints the same state as a `[OK]` / `[WARN]` line, so a scheduled check can catch it too. Re-binding stays a deliberate human action: no watcher, no auto-chase.
+
 ### 5.3 Write the overlay
 
 Copy `examples/agy-axis.example.yaml` to `%APPDATA%\mihomo-party\override\agy-pin.yaml` and replace:
@@ -192,6 +201,8 @@ profile:
 ```
 
 `store-selected: false` is what prevents the classic failure "pinned node silently died, group stayed on it".
+
+> **Where these keys actually come from.** In Clash Party the generator reads the `general:` module of `local-config.yaml`; `mihomo.yaml` is regenerated from it and will happily revert your hand edits (observed: `find-process-mode` snapped back to `strict` after a client restart). Put durable values in **both** places, or better: change them once in `local-config.yaml` and let the client regenerate. Verify after the next restart — a value that survives one restart but not two is not persisted.
 
 ### 5.5 Enable TUN
 

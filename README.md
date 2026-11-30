@@ -1,145 +1,242 @@
-# anti-antigravity
+# antigravity-house-arrest
 
-> 把某个只认"地区"的应用死死锁在指定地区，同时让其他流量老老实实直连、不烧一分额度。
+> **This README is written for an AI agent, not for a human.**
+> If you are a human, jump to [Human summary](#human-summary).
 
-一个很小的 Windows 工具集，解决一个很具体的坑：**Google Antigravity 在不受支持的地区会直接判定 `1008 / LOCATION_NOT_ELIGIBLE`，而它的后端进程有一部分根本不读系统代理/环境变量。**
+You are asked to make a region-locked application work, or to fix "it says my location is not eligible even though I have a proxy". Read this file completely before touching anything.
 
 ---
 
-## 问题长什么样
+## 1. What this repo does
 
-典型症状：
+Pins **every** network flow of a target application to a chosen region, while forcing **all other traffic to DIRECT** so it costs no proxy quota.
 
-```
-Error  Your current account is not eligible for Gemini Code Assist for individuals
-        because it is not currently available in your location.
-Error ID: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx-1008
-```
+It exists because application-level proxying is insufficient:
 
-日志里能抓到更直接的证据：
-
-```
-PERMISSION_DENIED (code 403): Your location is not eligible for this service
-at this time. Detected location: HK.
-reason: LOCATION_NOT_ELIGIBLE  error_number: 1008
-```
-
-而"我明明挂了代理"之所以没用，是因为：
-
-| 客户端 | 是否读 `HTTPS_PROXY` / 系统代理 | 结果 |
+| Client inside the target app | Reads `HTTPS_PROXY` / system proxy | Result |
 |---|---|---|
-| 登录 / token 校验 | 读 | 走代理 |
-| **模型调用 / 配额 / AICode** | **不读** | 直连 → 暴露真实出口地区 |
+| auth / token refresh | yes | proxied |
+| **model calls / quota / feature flags** | **no** | dials out directly → leaks real egress region |
 
-实测抓到的旁证（同一进程同时存在两种连接）：
+No environment variable can fix a client whose `http.Transport` has `Proxy = nil`. Only **TUN** (network-layer capture) can.
+
+## 2. Symptoms this fixes
+
+Diagnose from the app's log first. Windows path:
 
 ```
-language_server.exe → 127.0.0.1:7890     ← 读了代理的
-language_server.exe → 172.217.116.4:443  ← 没读代理，直连出去的
+%APPDATA%\<AppName>\logs\language_server.log
 ```
 
-## 思路
+Look for:
 
-**在网卡层截获，而不是在应用层劝说。** 四层叠加，缺一层就漏：
+```
+PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: XX
+reason: LOCATION_NOT_ELIGIBLE   error_number: 1008
+```
 
-1. **TUN 虚拟网卡** —— 唯一能抓住"不读代理设置"的客户端的办法。
-2. **进程规则** —— `PROCESS-NAME` + `PROCESS-PATH` 双保险，把目标进程钉到目标节点组。
-3. **域名规则** —— 进程识别失败时（TUN 下单连接偶发识别为空）用域名兜底。
-4. **显式直连组** —— 其余流量进 `AGY-OTHERS`，默认 `DIRECT`（不消耗机场额度），需要时一键放开。
+If you see `Detected location: XX`, the app is **not** leaving through your intended region. Do not attempt account-level workarounds first; fix the egress path.
 
-外加两个配套脚本：
+## 3. Preconditions — verify, do not assume
 
-- `scripts/agy-panel.ps1` —— 托盘小面板：看状态、换节点、切出站模式、开/关系统代理、**验证绑定**、节点退化自动切换。
-- `scripts/agy-guard.ps1` —— 命令行自检：系统代理 / TUN / 出口 / 内核规则 / **真实连接链**，五段输出。
+Run these and confirm before proceeding:
 
-## 快速开始
+```powershell
+# a) Clash Party / mihomo present and running
+Get-Process mihomo -ErrorAction SilentlyContinue | Select-Object Id, Path
 
-### 1. 前置
+# b) mihomo control pipe reachable (name varies; enumerate, never hardcode)
+[System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -match 'mihomo' }
 
-- Windows 10/11 + PowerShell 5.1
-- Clash Party（或任意支持 mihomo 覆写、TUN、进程规则的客户端）
-- 一个含有目标地区节点的订阅
+# c) TUN capable (Wintun/Meta adapter exists after enabling)
+Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Meta Tunnel|wintun' }
 
-### 2. 套用覆写
+# d) target app install path
+Test-Path "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe"
 
-复制 `examples/agy-axis.example.yaml` 到客户端的「覆写」里，把占位符替换掉：
+# e) target app's process names (do not guess)
+Get-Process | Where-Object { $_.Name -match 'Antigravity|language_server' } | Select-Object Id, Name
+```
 
-| 占位符 | 换成 |
+If (b) fails, the core is not running or is running elevated without a readable command line — enumerate `.\.\pipe\` instead of parsing the command line. This is the normal case on Windows because the core runs as SYSTEM.
+
+## 4. Decisions to obtain from the user
+
+Ask explicitly; do not default silently:
+
+1. **Target region** — country/region whose nodes are eligible (e.g. `TW`, `JP`, `SG`, `US`). Confirm against the product's published availability list.
+2. **Target application** — default `Google Antigravity` (`Antigravity.exe` + `language_server.exe`).
+3. **Quota policy** — default: only the target app may consume proxy quota; everything else DIRECT.
+4. **Whether to install the tray panel and autostart** — default yes.
+
+## 5. Procedure
+
+### 5.1 Locate the client config root
+
+```powershell
+$root = "$env:APPDATA\mihomo-party"      # Clash Party
+Test-Path "$root\override", "$root\work\config.yaml"
+```
+
+Key files and their roles — **this is the part most agents get wrong**:
+
+| File | Role | Safe to edit by hand? |
+|---|---|---|
+| `override\<id>.yaml` | your overlay (groups + rules) | **yes** — source of truth |
+| `override.yaml` | registry of overlay items | yes, schema below |
+| `profile.yaml` | per-subscription settings incl. `override: [id]` | yes |
+| `mihomo.yaml` | **core template** — `ipv6`, `profile.store-selected`, `find-process-mode`, `tun` | yes, but app-managed |
+| `local-config.yaml` | UI-managed state; **not** authoritative for the above keys | avoid |
+| `work\config.yaml` | generated runtime config | edit + hot-reload only, or let app regenerate |
+
+Overlay priority is **lower** than the app's own settings. Consequences:
+
+- `ipv6` / `profile.store-selected` **must** go into `mihomo.yaml`, not the overlay.
+- `proxy-groups+` / `+rules` **do** work from the overlay.
+
+### 5.2 Register the overlay
+
+`override.yaml`:
+
+```yaml
+items:
+  - id: agy-pin
+    name: App region pin
+    type: local
+    ext: yaml
+```
+
+`profile.yaml` — add the id to the **current** subscription item:
+
+```yaml
+items:
+  - id: <current-id>
+    # ...
+    override:
+      - agy-pin
+current: <current-id>
+```
+
+> Re-importing a subscription creates a **new id** and silently drops this reference. After any re-import, re-check that `override` still contains the id.
+
+### 5.3 Write the overlay
+
+Copy `examples/agy-axis.example.yaml` to `%APPDATA%\mihomo-party\override\agy-pin.yaml` and replace:
+
+| Placeholder | Replace with |
 |---|---|
-| `filter: "(?i)TW"` | 你的目标地区关键字（`TW` / `Japan` / `SG`…） |
-| `<YOUR_LOCALAPPDATA>` | `C:\Users\<你>\AppData\Local` |
+| `filter: "(?i)TW"` | target region keyword matching node names |
+| `<YOUR_LOCALAPPDATA>` | `C:\Users\<user>\AppData\Local` (mihomo does **not** expand env vars in rules) |
 
-> 注意：mihomo 不展开 `%LOCALAPPDATA%` 这类变量，`PROCESS-PATH` 必须写**绝对路径**。
+Rule order matters and must be exactly:
 
-### 3. 打开 TUN
+1. `PROCESS-NAME` × 2 (both app processes)
+2. `PROCESS-PATH` × 2 (absolute paths — catches sidecars and renamed helpers)
+3. `DOMAIN-SUFFIX` × 5 (app-specific endpoints only)
+4. ad-block rulesets
+5. `GEOIP,LAN` / `RULE-SET,cncidr` / `GEOIP,CN` → DIRECT
+6. `MATCH,<OTHERS-SELECTOR>`
 
-客户端里开启「虚拟网卡 / TUN」，协议栈用默认 Mixed。**这一步是必须的**，否则不读代理的客户端会绕过所有规则。
+**Never** put public Google domains (`oauth2`, `play`, `www.googleapis.com`, `lh3.googleusercontent.com`, `gstatic`, `fonts.*`) into the pinned group: those rules carry no process constraint, so every other app touching them would be billed.
 
-### 4. 验证
+### 5.4 Harden the core template
+
+Edit `%APPDATA%\mihomo-party\mihomo.yaml`:
+
+```yaml
+ipv6: false                 # kills future AAAA bypass when the host gains IPv6
+find-process-mode: always   # reliable process matching for TUN-captured flows
+profile:
+  store-selected: false     # do not persist a manual node pick; url-test re-picks the best on every start
+```
+
+`store-selected: false` is what prevents the classic failure "pinned node silently died, group stayed on it".
+
+### 5.5 Enable TUN
+
+TUN requires elevation. Either the user toggles **TUN / 虚拟网卡** in the client UI (one UAC prompt), or restart the client elevated.
+
+Without TUN the target app's non-proxy-aware clients will bypass every rule. Verify afterwards:
+
+```powershell
+Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric |
+  Select-Object InterfaceAlias, NextHop, RouteMetric
+```
+
+Expected: a `Mihomo` (or similar) interface with metric lower than the physical NIC.
+
+### 5.6 Apply and verify
+
+Reload, then assert state through the control pipe. `GET /configs`, `/rules`, `/proxies`, `/connections` are read-only and safe.
+
+```powershell
+# after: PUT /configs?force=true {"path":"<abs path to config>"}   (only if hot-reloading)
+# expected assertions
+/configs  : tun.enable=true ; ipv6=false ; find-process-mode=always
+/rules    : rules[0].type=ProcessName ; rules[0].payload=Antigravity.exe ; rules[0].proxy=<PINNED GROUP>
+            first Match rule -> <OTHERS GROUP>
+/proxies  : <PINNED GROUP>.fixed = ''            # empty == auto-pick, not pinned
+            <OTHERS GROUP>.now   = DIRECT
+```
+
+Then run the shipped self-check and **require it to pass**:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\agy-guard.ps1
 ```
 
-然后**真的发一条消息**，看最后一段是否报出连接链：
+Its last section reads real connections. If it reports "chain unverified" (no active connection), you must have the user send one message in the app, then re-run.
 
-```
-[OK]   Antigravity 连接 12 条，其中 0 条未走 AGY-TW
-       language_server.exe → aicode.googleapis.com  chain=TW 02 Hysteria | CT<-AGY-TW
-```
+Pass criteria — all of:
 
-没有活动连接时，脚本会明确写「连接链未验证」，不会假报通过。
+- `tun.enable=true`, TUN adapter `Up`
+- `ipv6=false`, `find-process-mode=always`
+- `<PINNED GROUP>.fixed` is empty
+- `<OTHERS GROUP>.now == DIRECT`
+- at least one live connection from the app's process with chain containing the pinned group
+- **0** app connections outside the pinned group
+- app log has no new `Detected location` / `error_number 1008`
 
-## 面板
+### 5.7 Optional: tray panel + autostart
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\agy-panel.ps1
 ```
 
-- 顶部：出站模式 / 系统代理 / **TUN 状态**（TUN 关掉会变红）
-- 「Antigravity 通道」：当前节点 + 延迟
-- 「其他应用」：默认 DIRECT；一键放开走节点（开始计费）
-- 「验证绑定」：读内核连接表，告诉你 N 条连接里有多少条没走目标组
-- 后台守护：60 秒一轮；当前节点**连续 2 次**异常才切换（避免抖动误切）；手动选节点后暂停 10 分钟
+Panel features: live TUN/mode/node status, switch pinned node, release others to quota, **verify binding** (counts connections that are NOT on the pinned group), node watchdog (switches only after 2 consecutive bad cycles, pauses 10 min after a manual pick).
 
-`-Check` 是无界面自检，7 项断言 + 退出码，适合塞进计划任务：
+Autostart: drop a shortcut with `-Minimized` into `shell:startup`. `-Check` is safe for scheduled tasks (GET-only, exit code = failure count). `-Shot` is read-only by design.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\agy-panel.ps1 -Check
-```
+## 6. Failure modes and the fix
 
-## 踩过的坑（都写在代码注释里了）
+| Symptom | Root cause | Fix |
+|---|---|---|
+| `Detected location: HK` but proxy configured | some clients ignore proxy env | enable TUN |
+| Works, then randomly breaks | `url-test` group stuck on a dead node (`fixed`) | `profile.store-selected: false` |
+| Overlay silently ignored after subscription update | new subscription id, `override: []` reset | re-add id to `profile.yaml` |
+| `ipv6`/`store-selected` in overlay has no effect | overlay priority is lower than app settings | put them in `mihomo.yaml` |
+| Other apps suddenly burn quota | public domains routed to pinned group | keep only app-specific domains |
+| Users' whole-machine traffic proxied | global mode selected | stay in rule mode; global mode bypasses all rules |
+| Node name says `TW` but egress is elsewhere | mislabeled node | verify egress with an IP-geo service per node |
 
-1. **环境变量对 Go 程序只覆盖一部分客户端** —— `http.Transport` 默认 `Proxy=nil`，只有显式使用 `ProxyFromEnvironment` 的客户端才读。这是本项目的起点。
-2. **进程名规则会被 TUN 下的短连接"漏掉"** —— 所以加了域名规则兜底，并把 `find-process-mode` 设为 `always`。
-3. **`url-test` 组被手动选中后会锁死（fixed）** —— 节点退化时不会自动换。解决办法是关掉 `profile.store-selected`，让每次启动重新自动挑选。
-4. **YAML 覆写管不了 `ipv6` / `store-selected`**（优先级低于应用自身配置），得改内核模板 `mihomo.yaml`。
-5. **面板自身也踩过坑**：管道 `ReadAsync` 在同步句柄上会退化成阻塞读；`Set-*` 绕过统一入口直接写注册表；最小化启动不触发 `Shown`。这些都已修，并留了注释。
+## 7. Do not
 
-## 已知限制
+- Do not commit `profile.yaml`, `config.yaml`, subscription URLs, node credentials. They contain tokens.
+- Do not trust node names — verify the real egress country.
+- Do not use global mode; it bypasses process rules and will leak the target app.
+- Do not assume `localhost` bypass when injecting `--proxy-server`; pass an explicit bypass list.
+- Do not "fix" a 1008 error by switching accounts before verifying the egress path.
 
-- **TUN 会接管全系统流量**。其他应用虽然走 `DIRECT`，但确实经过了内核一跳。若你的环境有 Docker/WSL/VMware，注意虚拟网卡冲突。
-- **走节点的流量会计入机场额度**。默认只有目标应用计费；点「放开」后其他应用也会计费。
-- **节点地区必须真实**。名字写 `TW` 不代表出口在 TW，请用 `ipinfo.io` 之类实测（本项目文档里的做法）。
-- **UDP 节点在某些网络下会被掐**（hysteria2 常见）。届时面板延迟会变 0，换 TCP 系节点（AnyTLS / Mierus 等）。
-- **不保证符合产品条款**。地区限制是服务方的策略，是否使用请自行判断并承担后果。
+## 8. Files
 
-## 安全
+| Path | Purpose |
+|---|---|
+| `scripts/agy-panel.ps1` | WinForms tray panel + `-Check` / `-Shot` |
+| `scripts/agy-guard.ps1` | CLI self-check, 5 sections, prints real chains |
+| `examples/agy-axis.example.yaml` | overlay template |
 
-**不要把本机的 `profile.yaml` / `config.yaml` / 订阅 URL 提交进仓库**，它们包含订阅令牌与节点凭据。仓库里的 `.gitignore` 已经把这些排除，示例文件用 `.example.yaml` 命名。
+## Human summary
 
----
+Google Antigravity refuses to work in unsupported regions — and part of its backend ignores your proxy, so it leaks your real location. This repo hijacks it at the network layer (TUN), pins it to a region by process **and** domain rules, and lets everything else go direct so your proxy quota is spent only where it matters. There is a small tray panel to check the real connection chain and to release other apps when you need them proxied.
 
-## English (short)
-
-A small Windows toolkit for pinning one application's traffic to a specific region while keeping everything else direct and off-quota.
-
-The core problem: some backend processes of the app ignore `HTTPS_PROXY`/system proxy and dial out directly, exposing the real egress region. Application-level proxying can't fix that — **TUN + process rules + domain fallback** can.
-
-Contents: a WinForms tray panel (status / node switch / binding verification / node watchdog) and a CLI self-check that reports the **actual connection chain**, not just inferred state.
-
-See `examples/agy-axis.example.yaml` for the overlay template. Never commit your subscription credentials.
-
-## License
-
-MIT
+MIT licensed. Use at your own risk; regional restrictions are the vendor's policy, not a security control.

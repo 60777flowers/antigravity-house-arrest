@@ -23,6 +23,9 @@ Treat every command below as if it could lock both of you out.
 6. **Never run bulk connection operations** ("close all connections", "delete all", mass `DELETE /connections`). Close at most the specific stale connections you can name, and say how many.
 7. **If a change is not required by the acceptance criteria, do not make it.** Curiosity is not a reason to touch a live network config.
 8. **State the blast radius before acting**: "drops existing connections for ~N seconds", "affects only browser process X", "read-only". If you cannot state it, you do not understand the change well enough to run it.
+9. **One action, one confirmation.** "Yes, you may edit the config" does **not** mean "yes, you may hot-reload / switch mode / toggle the proxy / restart the core". Ask for each destructive step separately, and never bundle them.
+10. **`-Check` is the only read-only entry point** (GET only). `-Shot` writes a PNG and still builds the UI; the panel itself is a **control surface** that can flip TUN, switch nodes and rewrite the system proxy. Never run the panel and call it "just a check".
+11. **Before any risky step, confirm an alternative channel exists** (phone hotspot, mobile tethering, a second machine). If the agent is running over the same link it is about to modify, say so out loud.
 
 ### Rollback kit — memorise before editing
 
@@ -35,8 +38,10 @@ Copy-Item "$env:APPDATA\mihomo-party\work\config.yaml.bak-<stamp>" `
 Copy-Item "$env:APPDATA\mihomo-party\override\agy-pin.yaml.bak-<stamp>" `
           "$env:APPDATA\mihomo-party\override\agy-pin.yaml" -Force
 
-# 3) if the core is wedged: disable TUN first (restores the physical route
-#    immediately), then restart the client
+# 3) DO NOT "recover" by flipping TUN or the system proxy.
+#    If the user is remote and depends on this proxy, that can cut them off
+#    completely - including cutting you off. A wedged core means: stop, report,
+#    and let a human who is physically present decide.
 ```
 
 If you have no timestamped backup, you are not ready to edit.
@@ -103,7 +108,7 @@ Ask explicitly; do not default silently:
 1. **Target region** — country/region whose nodes are eligible (e.g. `TW`, `JP`, `SG`, `US`). Confirm against the product's published availability list.
 2. **Target application** — default `Google Antigravity` (`Antigravity.exe` + `language_server.exe`).
 3. **Quota policy** — default: only the target app may consume proxy quota; everything else DIRECT.
-4. **Whether to install the tray panel and autostart** — default yes.
+4. **Whether to install the tray panel and autostart** — default **no**. The panel can flip TUN and rewrite the system proxy on its own (TUN self-heal), so installing it is a behaviour change, not a UI nicety. Get an explicit opt-in.
 
 ## 5. Procedure
 
@@ -241,7 +246,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\agy-panel.ps1
 
 Panel features: live TUN/mode/node status, switch pinned node, release others to quota, **verify binding** (counts connections that are NOT on the pinned group), node watchdog (switches only after 2 consecutive bad cycles, pauses 10 min after a manual pick).
 
-Autostart: drop a shortcut with `-Minimized` into `shell:startup`. `-Check` is safe for scheduled tasks (GET-only, exit code = failure count). `-Shot` is read-only by design.
+Autostart: drop a shortcut with `-Minimized` into `shell:startup` — but only with the user's opt-in, and tell them it can enable TUN automatically. `-Check` is the safe scheduled-task entry (GET-only, exit code = failure count). `-Shot` is **not** read-only: it saves a PNG wherever you point it and still runs the refresh path.
 
 ## 6. Failure modes and the fix
 

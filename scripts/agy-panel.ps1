@@ -295,7 +295,7 @@ Add-Button '刷新' 14 406 90 30 { } | Out-Null
 Add-Button '验证绑定' 112 406 110 30 { } | Out-Null
 Add-Button '打开 Clash Party' 400 406 142 30 { Start-Process $script:clashPartyExe } | Out-Null
 
-$script:logFile = '$PSScriptRoot\agy-panel.log'
+$script:logFile = "$PSScriptRoot\agy-panel.log"
 function Write-Log($m) {
     $line = "$(Get-Date -Format 'MM-dd HH:mm:ss')  $m"
     $log.AppendText($line + "`r`n") | Out-Null

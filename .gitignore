@@ -32,7 +32,7 @@ agy-backup-*/
 **/profiles/
 
 # --- 例外：示例配置允许入库（用 .example.yaml 命名）---
-!*.example.yaml
+!examples/agy-axis.example.yaml
 
 # --- 编辑器 / 系统 ---
 .vscode/

@@ -1,0 +1,43 @@
+# ============================================================
+# 公开仓库 .gitignore —— 凡是「本机真实配置」一律不进版本库
+# ============================================================
+
+# --- 绝不入库：真实订阅与内核配置（含订阅 URL / 节点密码 / UUID）---
+profile.yaml
+config.yaml
+local-config.yaml
+mihomo.yaml
+override.yaml
+work/
+override/
+*.yaml.bak
+*.yaml.bak-*
+*.yaml.bak2-*
+
+# --- 本机运行产物 ---
+*.log
+agy-panel.log
+admin-report.txt
+panel-shot*.png
+panel-self.png
+mutex-probe.*
+
+# --- 备份快照与报告 ---
+agy-backup-*/
+*.bak
+*.bak-*
+
+# --- 如果误把系统配置目录放进来 ---
+.mihomo-party/
+**/profiles/
+
+# --- 例外：示例配置允许入库（用 .example.yaml 命名）---
+!*.example.yaml
+
+# --- 编辑器 / 系统 ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

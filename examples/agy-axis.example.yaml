@@ -1,0 +1,49 @@
+# Antigravity 常驻地区 + 其余流量直连
+# 放进 Clash Party 的「覆写」里使用；请替换 <YOUR_...> 占位符
+#
+# 设计要点：
+#   1) 进程名 + 进程路径 + 域名 三重兜底（实测 12/12 连接由进程名命中）
+#   2) 只写「该应用专属」的域名，公共 Google 域名（oauth2/play/www.googleapis/lh3 等）
+#      不要加进来 —— 它们没有进程限制，会让其他应用也走付费节点
+#   3) 其余流量落到 AGY-OTHERS，默认 DIRECT，不消耗机场额度
+
+proxy-groups+:
+  - name: AGY-TW
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    include-all: true
+    filter: "(?i)TW"          # 目标地区关键字：TW / Japan / SG / US ...
+
+  - name: AGY-OTHERS
+    type: select
+    include-all: true
+    proxies:
+      - DIRECT                # 默认直连（不花额度）
+
++rules:
+  # --- 第一梯队：进程识别（主力，实测全部命中）---
+  - PROCESS-NAME,Antigravity.exe,AGY-TW
+  - PROCESS-NAME,language_server.exe,AGY-TW
+  - PROCESS-PATH,<YOUR_LOCALAPPDATA>\Programs\antigravity\Antigravity.exe,AGY-TW
+  - PROCESS-PATH,<YOUR_LOCALAPPDATA>\Programs\antigravity\resources\bin\language_server.exe,AGY-TW
+
+  # --- 第二梯队：仅该应用专属域名（进程识别为空时兜底）---
+  - DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,AGY-TW
+  - DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,AGY-TW
+  - DOMAIN-SUFFIX,aicode.googleapis.com,AGY-TW
+  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,AGY-TW
+  - DOMAIN-SUFFIX,antigravity.google.com,AGY-TW
+
+  # --- 广告拦截（沿用订阅原有两条）---
+  - RULE-SET,block-domains,REJECT
+  - RULE-SET,adblock,REJECT
+
+  # --- 局域网 / 国内直连 ---
+  - GEOIP,LAN,DIRECT
+  - RULE-SET,cncidr,DIRECT
+  - GEOIP,CN,DIRECT
+
+  # --- 其余全部交给开关组 ---
+  - MATCH,AGY-OTHERS

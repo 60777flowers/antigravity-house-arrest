@@ -287,7 +287,9 @@ Autostart: drop a shortcut with `-Minimized` into `shell:startup` — but only w
    - AND,((NETWORK,udp),(DST-PORT,443),(PROCESS-NAME,chrome.exe)),REJECT
    ```
    Cost: those browsers lose HTTP/3 (slightly slower first connect on some sites). Reversible by deleting two lines.
-2. Launch the browser with `--disable-quic`.
+2. Launch the browser with `--disable-quic`. Working recipe, launcher and the traps
+   (the CLI auto-opens the *default* browser; clicking a link does too; rules need a
+   core reload before F5): `docs/dedicated-login-browser.md`.
 3. Accept it: the target app itself is unaffected because it is matched by **process**, not by protocol.
 
 **Do not** solve this by disabling TUN, switching to global mode, or rewriting the rule list.
@@ -309,7 +311,41 @@ Autostart: drop a shortcut with `-Minimized` into `shell:startup` — but only w
 |---|---|
 | `scripts/agy-panel.ps1` | WinForms tray panel + `-Check` / `-Shot` |
 | `scripts/agy-guard.ps1` | CLI self-check, 5 sections, prints real chains |
+| `scripts/agy-login-gate.ps1` | read-only fail-closed pre-flight for a one-shot `agy acp --login` |
+| `scripts/agy-login-budget.ps1` | atomic one-shot login budget; closable only on a verified credential |
 | `examples/agy-axis.example.yaml` | overlay template |
+| `docs/dedicated-login-browser.md` | forcing the OAuth consent flow onto the pinned route (QUIC, reload, `.com.tw`) |
+| `docs/ds-bot-acp-integration.md` | turning `agy acp` into DS Bot team members (discovery, auth, model ids, known bugs) |
+
+## 9. Turn it into DS Bot team members (`agy acp`)
+
+The pinned app can also be driven headlessly: `agy acp` is the official Agent
+Client Protocol stdio server, and DS Bot has a built-in `antigravity` engine that
+spawns it as a child process. One account can back two or three bots (e.g. Gemini
+4 Neon + Carbon) without any reverse proxy and without moving the credential.
+
+Short version:
+
+- Binary at `%LOCALAPPDATA%\agy\bin\agy.exe` (the official zip ships
+  `antigravity.exe`; hardlink it, do not copy 248 MB).
+- `agy acp --login` is interactive — run it in a real terminal, redirect its
+  output to a file (the URL is ~850 chars and console copy truncates it), and let
+  the human paste the single-use code. Never script that paste.
+- Credentials land in `~/.gemini/antigravity-cli/` + the Windows keyring, **not**
+  in `~/.gemini/antigravity-acp/acp_token.json`; the latter being absent is not a
+  failure.
+- DS Bot model ids drop the effort suffix: `local-antigravity/gemini-4-neon`, not
+  `...-neon-high`.
+- Keep ≤3 live sessions; treat an `invalid_account` / `403` / `429` as terminal.
+- Known DS Bot issue: `delegate_work` to a `local-*` bot may error with
+  `Cannot read properties of null (reading 'baseRoute')`, and delivery is **not**
+  guaranteed (observed both ways). Never re-dispatch because of that error —
+  check the bot's own chat and the CLI log for a matching `session/prompt`.
+
+Full runbook, model table, observability map, and the shipped one-shot login gate
+(`scripts/agy-login-gate.ps1`, `scripts/agy-login-budget.ps1`):
+`docs/ds-bot-acp-integration.md`. Region acceptance there still defers to the real
+egress check in §6 — a `TW` group label is policy evidence, not geography.
 
 ## Human summary
 
